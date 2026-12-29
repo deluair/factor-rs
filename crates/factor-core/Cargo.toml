@@ -8,3 +8,7 @@ description = "Pure base Rust empirical asset pricing core library (zero externa
 repository.workspace = true
 
 [dependencies]
+
+[[example]]
+name = "phd_replication"
+path = "../../examples/phd_replication.rs"
