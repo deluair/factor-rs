@@ -65,6 +65,7 @@ COMMON OPTIONS:
     --solver <auto|jacobi|lanczos> Eigensolver backend (default: auto)
     --skip-cols <N>               Leading identifier columns to skip in wide CSV
     --json                        Emit structured JSON output
+    --full                        Include full matrices/tables (loadings, factors, gamma_beta, tests, cov) in JSON
     -h, --help                    Show help
     -V, --version                 Show version"
     );
@@ -89,6 +90,7 @@ struct CliOpts {
     solver: Option<String>,
     skip_cols: Option<usize>,
     json: bool,
+    full: bool,
 }
 
 fn parse_opts(args: &[String]) -> Result<CliOpts> {
@@ -188,6 +190,7 @@ fn parse_opts(args: &[String]) -> Result<CliOpts> {
             "--include-alpha" => opts.include_alpha = true,
             "--zero-beta" => opts.zero_beta = true,
             "--json" => opts.json = true,
+            "--full" => opts.full = true,
             other => {
                 return Err(FactorError::invalid_parameter(
                     "option",
@@ -768,6 +771,7 @@ fn ipca_result_to_json(res: &factor_core::IpcaResult, full: bool) -> JsonValue {
             },
         ));
         entries.push(("factor_cov".to_string(), matrix_to_json(&res.factor_cov)));
+        entries.push(("factors".to_string(), matrix_to_json(&res.factors)));
     }
     JsonValue::Object(entries)
 }
@@ -1381,7 +1385,7 @@ fn cmd_estimate(opts: &CliOpts) -> Result<()> {
             None => None,
         };
         let (mode, results) =
-            run_pipeline_on_dataset(&dataset, preloaded_factors.as_ref(), opts, false)?;
+            run_pipeline_on_dataset(&dataset, preloaded_factors.as_ref(), opts, opts.full)?;
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
         let payload = JsonValue::Object(vec![
             (
@@ -1766,10 +1770,18 @@ fn cmd_pca(opts: &CliOpts) -> Result<()> {
         let panel = if let Some(path) = opts.returns_path.as_deref().or(opts.input_path.as_deref())
         {
             let tbl = read_csv_file(Path::new(path), CsvConfig::default())?;
-            let skip = opts
-                .skip_cols
-                .unwrap_or_else(|| auto_detect_skip_cols(&tbl));
-            load_wide_panel(&tbl, skip)?
+            if opts.skip_cols.is_none() {
+                if let Some((a_col, p_col, r_col, c_cols)) = detect_long_panel_columns(&tbl.headers)
+                {
+                    build_long_panel(&tbl, a_col, p_col, r_col, &c_cols)?
+                } else {
+                    let skip = auto_detect_skip_cols(&tbl);
+                    load_wide_panel(&tbl, skip)?
+                }
+            } else {
+                let skip = opts.skip_cols.unwrap_or(0);
+                load_wide_panel(&tbl, skip)?
+            }
         } else {
             simulate_benchmark_panel(&preset_config(opts.preset.as_deref())?)?.panel
         };
@@ -1789,8 +1801,9 @@ fn cmd_pca(opts: &CliOpts) -> Result<()> {
         });
         let res = asymptotic_pca(&panel, &cfg)?;
 
-        if opts.json || opts.output_path.is_some() {
-            let payload = pca_result_to_json(&res, panel.n_assets(), panel.n_periods(), k, false);
+        if opts.json || opts.full || opts.output_path.is_some() {
+            let payload =
+                pca_result_to_json(&res, panel.n_assets(), panel.n_periods(), k, opts.full);
             write_and_print_json(opts.output_path.as_deref(), &payload)
         } else {
             println!(
@@ -1853,8 +1866,8 @@ fn cmd_ipca(opts: &CliOpts) -> Result<()> {
         };
         let res = fit_ipca(&panel, &cfg)?;
 
-        if opts.json || opts.output_path.is_some() {
-            let payload = ipca_result_to_json(&res, false);
+        if opts.json || opts.full || opts.output_path.is_some() {
+            let payload = ipca_result_to_json(&res, opts.full);
             write_and_print_json(opts.output_path.as_deref(), &payload)
         } else {
             println!(
@@ -1914,8 +1927,8 @@ fn cmd_three_pass(opts: &CliOpts) -> Result<()> {
         cfg.pca_solver = parse_solver(opts.solver.as_deref())?;
         let res = giglio_xiu_three_pass(&returns, &candidates, cand_names.as_deref(), &cfg)?;
 
-        if opts.json || opts.output_path.is_some() {
-            let payload = three_pass_result_to_json(&res, false);
+        if opts.json || opts.full || opts.output_path.is_some() {
+            let payload = three_pass_result_to_json(&res, opts.full);
             write_and_print_json(opts.output_path.as_deref(), &payload)
         } else {
             println!(
@@ -1973,8 +1986,8 @@ fn cmd_hlz(opts: &CliOpts) -> Result<()> {
         };
         let res = evaluate_factor_zoo(&hypotheses, &cfg)?;
 
-        if opts.json || opts.output_path.is_some() {
-            let payload = hlz_result_to_json(&res, false);
+        if opts.json || opts.full || opts.output_path.is_some() {
+            let payload = hlz_result_to_json(&res, opts.full);
             write_and_print_json(opts.output_path.as_deref(), &payload)
         } else {
             println!(
@@ -2024,8 +2037,8 @@ fn cmd_sharpe(opts: &CliOpts) -> Result<()> {
         let cfg = SharpeTestConfig::default();
         let res = barillas_shanken_spanning_test(&bench, &test_f, &cfg)?;
 
-        if opts.json || opts.output_path.is_some() {
-            let payload = JsonValue::Object(vec![
+        if opts.json || opts.full || opts.output_path.is_some() {
+            let mut entries = vec![
                 (
                     "estimator".to_string(),
                     JsonValue::String("barillas_shanken_spanning_test".to_string()),
@@ -2052,7 +2065,22 @@ fn cmd_sharpe(opts: &CliOpts) -> Result<()> {
                     "wald_chi2_pvalue".to_string(),
                     JsonValue::Number(res.wald_chi2_pvalue),
                 ),
-            ]);
+            ];
+            if opts.full {
+                entries.push(("df1".to_string(), JsonValue::Int(res.df1 as i64)));
+                entries.push(("df2".to_string(), JsonValue::Int(res.df2 as i64)));
+                entries.push(("alphas".to_string(), JsonValue::from_f64_slice(&res.alphas)));
+                entries.push((
+                    "alpha_se_ols".to_string(),
+                    JsonValue::from_f64_slice(&res.alpha_se_ols),
+                ));
+                entries.push((
+                    "alpha_t_ols".to_string(),
+                    JsonValue::from_f64_slice(&res.alpha_t_ols),
+                ));
+                entries.push(("betas".to_string(), matrix_to_json(&res.betas)));
+            }
+            let payload = JsonValue::Object(entries);
             write_and_print_json(opts.output_path.as_deref(), &payload)
         } else {
             println!(

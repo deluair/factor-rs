@@ -245,6 +245,50 @@ fn main() -> Result<()> {
 }
 ```
 
+### Python, R & Stata Wrappers (Zero Extra Crates)
+
+After building `factor-cli` (`cargo build --release`), Economics and Finance researchers can call the compiled Rust engine directly from Python, R, or Stata with zero compiled C/PyO3/extendr bindings and zero extra crates. Each wrapper auto-discovers `factor-cli` via `FACTOR_CLI_BIN`, `$CARGO_TARGET_DIR`, `target/release/`, or `PATH`, marshals inputs to temporary CSVs at full IEEE-754 double precision, and parses `factor-cli --json --full` output back into native objects.
+
+**Python (`wrappers/python/factor_py.py` — stdlib + NumPy):**
+
+```python
+import sys
+sys.path.insert(0, "wrappers/python")
+import factor_py as fp
+
+pca = fp.pca("benchmarks/data/real_acm_term_premia.csv", k=3, k_max=3)  # returns NumPy arrays
+ipca = fp.ipca("benchmarks/data/parity.csv", k=5, include_alpha=True)
+gx = fp.three_pass(returns_nt, candidate_factors_dt, k=5, zero_beta=True)
+hlz = fp.hlz({"MKT": 4.5, "SMB": 2.1, "HML": 3.4}, alpha=0.05)
+sh = fp.sharpe(benchmark_k1t, test_factors_k2t)
+```
+
+Verify with runnable doctests and end-to-end showcase: `python3 -m doctest -v wrappers/python/factor_py.py && python3 wrappers/python/factor_py.py`.
+
+**R (`wrappers/r/factor.R` — `data.table::fwrite` + tidy R lists/data.frames):**
+
+```r
+source("wrappers/r/factor.R")
+
+pca  <- factor_pca("benchmarks/data/real_acm_term_premia.csv", k = 3, k_max = 3)
+ipca <- factor_ipca(panel_df, k = 5, include_alpha = TRUE)
+gx   <- factor_three_pass(returns_mat, factors_mat, k = 5, zero_beta = TRUE)
+hlz  <- factor_hlz(c(MKT = 4.5, SMB = 2.1, HML = 3.4), alpha = 0.05)  # hlz$tests data.frame
+sh   <- factor_sharpe(bench_mat, test_mat)                             # sh$summary data.frame
+```
+
+**Stata (`wrappers/stata/factor.ado` — built-in Stata + Mata, stores `e()` / `r()`):**
+
+```stata
+adopath + "wrappers/stata"
+
+factor pca r1-r50, k(5) kmax(8) demean(ts)             // e(total_r2), e(k_opt_ic1), e(loadings), e(factors)
+factor ipca ret char1-char10, id(permno) time(ym) k(5) alpha  // e(total_r2), e(gamma_beta), e(gamma_alpha)
+factor threepass, returns(r1-r50) factors(mkt smb hml) k(5)   // posts e(b), HAC e(V) -> `ereturn display`, `test`
+factor hlz t_stat, name(factor_name) alpha(0.05)        // r(n_rejected_bhy), r(t_hurdle_bhy_first), r(tests)
+factor sharpe, benchmark(mkt smb hml) factors(rmw cma)  // r(delta_sh2), r(grs_f_stat), r(p_value), r(betas)
+```
+
 ---
 
 ## Numerical Parity & Verification
@@ -278,7 +322,7 @@ python3 benchmarks/compare_parity.py
 - **Small panels:** On `parity.csv` ($N = 100, T = 120$), Rust (`25.76 ms`) trails NumPy/OpenBLAS (`23.04 ms`, `0.89×`) because vendor BLAS outperforms unblocked pure-Rust loops plus thread-dispatch overhead on tiny dense matrices.
 - **Long-panel CSV parsing:** `factor-cli` parses 180,000 long-panel rows single-threaded via `BTreeMap<String, usize>` key lookups (`296.72–311.02 ms` on `b1`) to preserve zero dependencies. This is faster than StataNow `import delimited` (`561.00 ms`), but slower than pandas (`98.08 ms`) and R (`29.00 ms`).
 - **Multi-core scaling plateau:** `std::thread::scope` accelerates Gram products, Lanczos matvecs, period-level IPCA updates, and bootstrap draws, whereas Cyclic Jacobi sweeps remain serial and $360 \times 360$ matrices saturate around 8–10 cores (18-thread `rust_ms5` at `13.56 ms` trails 10-thread `rust_m5` at `12.48 ms`).
-- **Known edge cases & scope:** Exact rank-deficient panels (such as the 5-factor NY Fed ACM affine term-premia panel) require setting `--k-max` strictly inside the positive-eigenvalue subspace. Weakly spanned candidate factors in Giglio-Xiu Pass 3 trigger `is_weak_warning`. v0.1 ships a Rust library crate and JSON/CSV CLI; native PyO3/R bindings are not included.
+- **Known edge cases & scope:** Exact rank-deficient panels (such as the 5-factor NY Fed ACM affine term-premia panel) require setting `--k-max` strictly inside the positive-eigenvalue subspace. Weakly spanned candidate factors in Giglio-Xiu Pass 3 trigger `is_weak_warning`. v0.1 ships a Rust library crate, JSON/CSV CLI, and zero-dependency subprocess wrappers for Python/R/Stata (`wrappers/`); native C-ABI/PyO3/extendr bindings are not included.
 
 ---
 
@@ -307,6 +351,10 @@ factor-rs/
 │   ├── MATH_SPEC.md            # Complete derivations & parity contracts
 │   ├── AUDIT_REPORT.md         # Adversarial Reviewer 2 audit & fixes
 │   └── DATA_PROVENANCE.md      # Primary public data sources & row counts
+├── wrappers/
+│   ├── python/factor_py.py     # Zero-dep Python + NumPy CLI wrapper & doctests
+│   ├── r/factor.R              # R CLI wrapper (data.table::fwrite -> tidy list/df)
+│   └── stata/factor.ado        # Stata/Mata CLI wrapper (temp CSV + shell -> e()/r())
 └── scripts/
     └── verify.sh               # Local CI gate (fmt, clippy, release tests)
 ```

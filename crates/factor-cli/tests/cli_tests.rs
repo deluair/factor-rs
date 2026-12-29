@@ -427,6 +427,70 @@ fn cli_individual_estimator_subcommands() {
     let r_sh = run_cli(&["sharpe", "--preset", "parity", "--json"]);
     assert!(r_sh.status.success(), "{}", stderr_str(&r_sh));
     assert!(stdout_str(&r_sh).contains("\"grs_f_stat\""));
+
+    // Verify --full flag emits complete matrices/tables for foreign language wrappers.
+    let r_pca_full = run_cli(&[
+        "pca",
+        "--input",
+        wide_csv.to_str().expect("w"),
+        "-k",
+        "3",
+        "--json",
+        "--full",
+    ]);
+    assert!(r_pca_full.status.success(), "{}", stderr_str(&r_pca_full));
+    let s_pca_full = stdout_str(&r_pca_full);
+    assert!(s_pca_full.contains("\"loadings\""));
+    assert!(s_pca_full.contains("\"factors\""));
+
+    let r_ipca_full = run_cli(&[
+        "ipca",
+        "--input",
+        long_csv.to_str().expect("l"),
+        "-k",
+        "2",
+        "--include-alpha",
+        "--json",
+        "--full",
+    ]);
+    assert!(r_ipca_full.status.success(), "{}", stderr_str(&r_ipca_full));
+    let s_ipca_full = stdout_str(&r_ipca_full);
+    assert!(s_ipca_full.contains("\"gamma_beta\""));
+    assert!(s_ipca_full.contains("\"gamma_alpha\""));
+    assert!(s_ipca_full.contains("\"factors\""));
+
+    let r_gx_full = run_cli(&[
+        "three-pass",
+        "--preset",
+        "parity",
+        "-k",
+        "4",
+        "--json",
+        "--full",
+    ]);
+    assert!(r_gx_full.status.success(), "{}", stderr_str(&r_gx_full));
+    let s_gx_full = stdout_str(&r_gx_full);
+    assert!(s_gx_full.contains("\"cov_hac\""));
+    assert!(s_gx_full.contains("\"eta\""));
+
+    let r_hlz_full = run_cli(&[
+        "hlz",
+        "--input",
+        zoo_csv.to_str().expect("z"),
+        "--alpha",
+        "0.05",
+        "--json",
+        "--full",
+    ]);
+    assert!(r_hlz_full.status.success(), "{}", stderr_str(&r_hlz_full));
+    assert!(stdout_str(&r_hlz_full).contains("\"tests\""));
+
+    let r_sh_full = run_cli(&["sharpe", "--preset", "parity", "--json", "--full"]);
+    assert!(r_sh_full.status.success(), "{}", stderr_str(&r_sh_full));
+    let s_sh_full = stdout_str(&r_sh_full);
+    assert!(s_sh_full.contains("\"alphas\""));
+    assert!(s_sh_full.contains("\"betas\""));
+    assert!(s_sh_full.contains("\"df1\""));
 }
 
 #[test]
