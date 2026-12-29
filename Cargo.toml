@@ -1,0 +1,18 @@
+[workspace]
+members = ["crates/factor-core", "crates/factor-cli"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Md Deluair Hossen"]
+description = "Empirical asset pricing in pure base Rust: Connor-Korajczyk PCA, Kelly-Pruitt-Su IPCA, Giglio-Xiu 3-Pass, Harvey-Liu-Zhu multiple testing, and Barillas-Shanken squared Sharpe tests."
+repository = "https://github.com/deluair/factor-rs"
+keywords = ["finance", "asset-pricing", "econometrics", "pca", "ipca"]
+categories = ["science", "mathematics", "algorithms"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

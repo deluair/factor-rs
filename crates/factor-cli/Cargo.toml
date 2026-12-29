@@ -1,0 +1,11 @@
+[package]
+name = "factor-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Zero-dependency CLI front-end for factor-core empirical asset pricing estimators"
+repository.workspace = true
+
+[dependencies]
+factor-core = { path = "../factor-core" }

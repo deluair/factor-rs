@@ -1,0 +1,10 @@
+[package]
+name = "factor-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Pure base Rust empirical asset pricing core library (zero external dependencies)"
+repository.workspace = true
+
+[dependencies]

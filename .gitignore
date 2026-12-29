@@ -1,0 +1,18 @@
+# Build outputs
+/target
+Cargo.lock
+
+# Generated benchmark data and logs
+benchmarks/data/*.csv
+*.log
+
+# Prompt and Python cache artifacts
+.prompts/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# OS / editor artifacts
+.DS_Store
+*.swp
+*~

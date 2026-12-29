@@ -1,0 +1,180 @@
+{
+  "seed": 42,
+  "real_sources": {
+    "real_data_dir": "/tmp/rust-econ-fleet/real_data",
+    "shiller_ie_real": {
+      "rows": 1867,
+      "date_min": "1871-01-01",
+      "date_max": "2026-07-01"
+    },
+    "acm_term_premia_real": {
+      "rows": 15000,
+      "monthly_rows": 7860,
+      "maturities": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10
+      ],
+      "diff_periods": 785,
+      "date_min": "1961-07",
+      "date_max": "2026-11"
+    },
+    "cboe_vix_real": {
+      "rows": 15000,
+      "vix_daily_rows": 5823,
+      "vix_monthly_rows": 277,
+      "date_min": "2003-12-11",
+      "date_max": "2026-12-14"
+    },
+    "aligned_macro_rows": 781,
+    "aligned_macro_min": "1961-07",
+    "aligned_macro_max": "2026-07"
+  },
+  "parity": {
+    "n_assets": 100,
+    "n_periods": 120,
+    "n_characteristics": 10,
+    "n_factors": 5,
+    "n_candidates": 4,
+    "macro_anchor_cols": [
+      "r_eq",
+      "r_bond",
+      "d_ln_vix",
+      "d_tp10",
+      "cpi_inf"
+    ],
+    "macro_window_start": "2016-08",
+    "macro_window_end": "2026-07",
+    "real_macro_means": {
+      "r_eq": 0.009645338856030325,
+      "r_bond": -0.00244867602566383,
+      "d_ln_vix": 0.0024829109852023876,
+      "d_tp10": 0.0001222456157658493,
+      "cpi_inf": 0.002809156604863419
+    },
+    "real_macro_stds": {
+      "r_eq": 0.03514444596828222,
+      "r_bond": 0.018536999062064418,
+      "d_ln_vix": 0.23263091990274185,
+      "d_tp10": 0.0020084879921915834,
+      "cpi_inf": 0.0034054462358412687
+    },
+    "factor_vols": [
+      0.047445002057181,
+      0.03700710160460118,
+      0.028865539251588926,
+      0.02251512061623936,
+      0.017561794080666705
+    ],
+    "true_risk_premia": [
+      0.011641763501501715,
+      0.007745196776587317,
+      0.004999658057162572,
+      0.0030872888502978886,
+      0.0017743786444869973
+    ],
+    "true_candidate_premia": [
+      0.010416153077496203,
+      0.01058871517232973,
+      0.005127051567486387,
+      0.0
+    ],
+    "candidate_names": [
+      "SP500_MACRO",
+      "BOND_MACRO",
+      "VOL_ERP_MACRO",
+      "WEAK_NOISE"
+    ],
+    "panel_ret_std": 0.10274495913980197,
+    "macro_svd_vt_norm": 2.23606797749979
+  },
+  "parity_zoo": {
+    "n_factors": 200,
+    "n_periods": 120,
+    "n_true_factors": 30,
+    "pairwise_corr": 0.25,
+    "monthly_vol": 0.045
+  },
+  "scale": {
+    "n_assets": 500,
+    "n_periods": 360,
+    "n_characteristics": 10,
+    "n_factors": 5,
+    "n_candidates": 4,
+    "macro_anchor_cols": [
+      "r_eq",
+      "r_bond",
+      "d_ecy",
+      "d_tp10",
+      "cpi_inf"
+    ],
+    "macro_window_start": "1996-08",
+    "macro_window_end": "2026-07",
+    "real_macro_means": {
+      "r_eq": 0.006889759522087188,
+      "r_bond": 0.0015272951758252943,
+      "d_ecy": 1.589096236233635e-05,
+      "d_tp10": -2.527228483762047e-05,
+      "cpi_inf": 0.0021280630816296396
+    },
+    "real_macro_stds": {
+      "r_eq": 0.0371294179302444,
+      "r_bond": 0.019199063433084484,
+      "d_ecy": 0.002817697738244224,
+      "d_tp10": 0.0023921447141494814,
+      "cpi_inf": 0.0036171122914799847
+    },
+    "factor_vols": [
+      0.050124714205829944,
+      0.03909727708054736,
+      0.03049587612282694,
+      0.023786783375805014,
+      0.018553691033127914
+    ],
+    "true_risk_premia": [
+      0.012299294826910315,
+      0.008182648499550334,
+      0.005282040686606285,
+      0.003261660123979381,
+      0.0018745962396765708
+    ],
+    "true_candidate_premia": [
+      0.009417231429563027,
+      0.008011707691628645,
+      0.009555293842377282,
+      0.0
+    ],
+    "candidate_names": [
+      "SP500_MACRO",
+      "BOND_MACRO",
+      "VOL_ERP_MACRO",
+      "WEAK_NOISE"
+    ],
+    "panel_ret_std": 0.10663784322713526,
+    "macro_svd_vt_norm": 2.23606797749979
+  },
+  "scale_zoo": {
+    "n_factors": 315,
+    "n_periods": 360,
+    "n_true_factors": 47,
+    "pairwise_corr": 0.25,
+    "monthly_vol": 0.045
+  },
+  "file_sizes_bytes": {
+    "real_macro_factors.csv": 82853,
+    "real_acm_term_premia.csv": 170344,
+    "parity.csv": 2443434,
+    "parity_factors.csv": 10302,
+    "parity_zoo.csv": 5238,
+    "scale.csv": 36654748,
+    "scale_factors.csv": 30942,
+    "scale_zoo.csv": 8194
+  }
+}
