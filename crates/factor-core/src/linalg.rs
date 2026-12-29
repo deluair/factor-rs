@@ -740,26 +740,311 @@ pub(crate) fn worker_count() -> usize {
     current_num_threads()
 }
 
+/// Overflow-safe $\sqrt{x^2 + 1}$ with a zero-overhead fast path for normal IEEE-754 inputs.
+#[inline]
+fn hypot_one(x: f64) -> f64 {
+    let ax = x.abs();
+    if ax <= 1e150 {
+        (ax * ax + 1.0).sqrt()
+    } else {
+        ax.hypot(1.0)
+    }
+}
+
+/// Minimum FLOPs before spawning `std::thread::scope` workers for dense kernels.
+const PARALLEL_FLOP_THRESHOLD: usize = 16_000_000;
+
 /// Compute load-balanced row partition boundaries `0 = r_0 < r_1 < ... < r_P = n`
-/// so each chunk `[r_t, r_{t+1})` performs ~equal upper-triangle inner products.
-fn balanced_upper_triangle_splits(n: usize, n_threads: usize) -> Vec<usize> {
-    let p = n_threads.min(n).max(1);
+/// aligned to `align`-row tiles so each chunk performs ~equal upper-triangle work
+/// with zero false sharing across threads.
+fn balanced_upper_triangle_splits_aligned(n: usize, n_threads: usize, align: usize) -> Vec<usize> {
+    let a = align.max(1);
+    let n_blocks = n.div_ceil(a);
+    let p = n_threads.min(n_blocks).max(1);
     let mut splits = Vec::with_capacity(p + 1);
     splits.push(0);
-    let nf = n as f64;
+    let nbf = n_blocks as f64;
     for t in 1..p {
         let rem_frac = (1.0 - (t as f64) / (p as f64)).max(0.0);
-        let raw = (nf * (1.0 - rem_frac.sqrt())).round() as usize;
-        let prev = splits[t - 1];
-        let max_allowed = n.saturating_sub(p - t);
-        let split = raw.clamp(prev + 1, max_allowed.max(prev + 1));
-        splits.push(split.min(n));
+        let raw = (nbf * (1.0 - rem_frac.sqrt())).round() as usize;
+        let prev_blk = splits[t - 1] / a;
+        let max_blk = n_blocks.saturating_sub(p - t);
+        let blk = raw.clamp(prev_blk + 1, max_blk.max(prev_blk + 1));
+        splits.push((blk * a).min(n));
     }
     splits.push(n);
     splits
 }
 
-/// Dense matrix multiplication $C = A B$ (optionally parallelized via `std::thread::scope`).
+/// Zero-padded 4-column panel packing for a `p_len x n` slice of row-major `a_data`
+/// starting at row `p0`. Output layout: `panels[b * p_len * 4 + t * 4 + c]`.
+#[inline]
+fn pack_cols_4(a_data: &[f64], p0: usize, p_len: usize, n: usize, dst: &mut [f64]) {
+    let n_blk = n.div_ceil(4);
+    let n_full = n / 4;
+    for b in 0..n_full {
+        let col = b * 4;
+        let panel = &mut dst[b * p_len * 4..(b + 1) * p_len * 4];
+        for t in 0..p_len {
+            let src = &a_data[(p0 + t) * n + col..(p0 + t) * n + col + 4];
+            panel[t * 4..t * 4 + 4].copy_from_slice(src);
+        }
+    }
+    if n_full < n_blk {
+        let col = n_full * 4;
+        let rem = n - col;
+        let panel = &mut dst[n_full * p_len * 4..n_blk * p_len * 4];
+        for t in 0..p_len {
+            let src = &a_data[(p0 + t) * n + col..(p0 + t) * n + n];
+            let p_row = &mut panel[t * 4..t * 4 + 4];
+            p_row[..rem].copy_from_slice(src);
+            p_row[rem..].fill(0.0);
+        }
+    }
+}
+
+/// 4x4 register-tiled micro-kernel accumulating `pa` (`p_len x 4`) transposed times
+/// `pb` (`p_len x 4`) into `c_tile = [[f64; 4]; 4]`.
+#[inline]
+fn kernel_panel_4x4(pa: &[f64], pb: &[f64]) -> [[f64; 4]; 4] {
+    let mut c00 = 0.0_f64;
+    let mut c01 = 0.0_f64;
+    let mut c02 = 0.0_f64;
+    let mut c03 = 0.0_f64;
+    let mut c10 = 0.0_f64;
+    let mut c11 = 0.0_f64;
+    let mut c12 = 0.0_f64;
+    let mut c13 = 0.0_f64;
+    let mut c20 = 0.0_f64;
+    let mut c21 = 0.0_f64;
+    let mut c22 = 0.0_f64;
+    let mut c23 = 0.0_f64;
+    let mut c30 = 0.0_f64;
+    let mut c31 = 0.0_f64;
+    let mut c32 = 0.0_f64;
+    let mut c33 = 0.0_f64;
+
+    for (ac, bc) in pa.chunks_exact(4).zip(pb.chunks_exact(4)) {
+        let a0 = ac[0];
+        let a1 = ac[1];
+        let a2 = ac[2];
+        let a3 = ac[3];
+        let b0 = bc[0];
+        let b1 = bc[1];
+        let b2 = bc[2];
+        let b3 = bc[3];
+        c00 += a0 * b0;
+        c01 += a0 * b1;
+        c02 += a0 * b2;
+        c03 += a0 * b3;
+        c10 += a1 * b0;
+        c11 += a1 * b1;
+        c12 += a1 * b2;
+        c13 += a1 * b3;
+        c20 += a2 * b0;
+        c21 += a2 * b1;
+        c22 += a2 * b2;
+        c23 += a2 * b3;
+        c30 += a3 * b0;
+        c31 += a3 * b1;
+        c32 += a3 * b2;
+        c33 += a3 * b3;
+    }
+
+    [
+        [c00, c01, c02, c03],
+        [c10, c11, c12, c13],
+        [c20, c21, c22, c23],
+        [c30, c31, c32, c33],
+    ]
+}
+
+/// Write a 4x4 accumulator tile into the upper-triangle chunk `g_chunk`, clipping cleanly
+/// to `[0..chunk_rows, 0..n]`.
+#[inline]
+fn store_panel_tile_upper(
+    g_chunk: &mut [f64],
+    local_i: usize,
+    bi: usize,
+    bj: usize,
+    chunk_rows: usize,
+    n: usize,
+    c: &[[f64; 4]; 4],
+) {
+    let r_lim = 4.min(chunk_rows - local_i);
+    let c_lim = 4.min(n - bj);
+    if r_lim == 4 && c_lim == 4 {
+        for (r, cr) in c.iter().enumerate() {
+            let off = (local_i + r) * n + bj;
+            g_chunk[off] += cr[0];
+            g_chunk[off + 1] += cr[1];
+            g_chunk[off + 2] += cr[2];
+            g_chunk[off + 3] += cr[3];
+        }
+    } else {
+        for (r, cr) in c.iter().enumerate().take(r_lim) {
+            let row_i = bi + r;
+            let off = (local_i + r) * n + bj;
+            for (s, &val) in cr.iter().enumerate().take(c_lim) {
+                if bj + s >= row_i {
+                    g_chunk[off + s] += val;
+                }
+            }
+        }
+    }
+}
+
+/// Compute upper-triangle rows `[r_start, r_start + chunk_rows)` of `G = A' A` from a
+/// pre-packed panel slice `panels` for one `KC` block of length `p_len`.
+#[inline]
+fn gram_ata_panels_chunk(
+    panels: &[f64],
+    p_len: usize,
+    n: usize,
+    n_blk: usize,
+    r_start: usize,
+    chunk_rows: usize,
+    g_chunk: &mut [f64],
+) {
+    let bi_b_start = r_start / 4;
+    let bi_b_end = (r_start + chunk_rows).div_ceil(4);
+    let stride = p_len * 4;
+    for bi_b in bi_b_start..bi_b_end {
+        let bi = bi_b * 4;
+        let local_i = bi - r_start;
+        let pa = &panels[bi_b * stride..(bi_b + 1) * stride];
+        for bj_b in bi_b..n_blk {
+            let bj = bj_b * 4;
+            let pb = &panels[bj_b * stride..(bj_b + 1) * stride];
+            let tile = kernel_panel_4x4(pa, pb);
+            store_panel_tile_upper(g_chunk, local_i, bi, bj, chunk_rows, n, &tile);
+        }
+    }
+}
+
+/// Pack 4-row tiles of `a_data[row_start..row_start+row_count, p0..p0+p_len]` into
+/// `pa_dst[bi_b * p_len * 4 + t * 4 + r]` (zero-padded for tail rows).
+#[inline]
+fn pack_rows_4(
+    a_data: &[f64],
+    row_start: usize,
+    row_count: usize,
+    k: usize,
+    p0: usize,
+    p_len: usize,
+    pa_dst: &mut [f64],
+) {
+    let m_blk = row_count.div_ceil(4);
+    let m_full = row_count / 4;
+    for b in 0..m_full {
+        let i = row_start + b * 4;
+        let panel = &mut pa_dst[b * p_len * 4..(b + 1) * p_len * 4];
+        let r0 = &a_data[i * k + p0..i * k + p0 + p_len];
+        let r1 = &a_data[(i + 1) * k + p0..(i + 1) * k + p0 + p_len];
+        let r2 = &a_data[(i + 2) * k + p0..(i + 2) * k + p0 + p_len];
+        let r3 = &a_data[(i + 3) * k + p0..(i + 3) * k + p0 + p_len];
+        for t in 0..p_len {
+            let off = t * 4;
+            panel[off] = r0[t];
+            panel[off + 1] = r1[t];
+            panel[off + 2] = r2[t];
+            panel[off + 3] = r3[t];
+        }
+    }
+    if m_full < m_blk {
+        let i = row_start + m_full * 4;
+        let rem = row_count - m_full * 4;
+        let panel = &mut pa_dst[m_full * p_len * 4..m_blk * p_len * 4];
+        for t in 0..p_len {
+            let off = t * 4;
+            for r in 0..rem {
+                panel[off + r] = a_data[(i + r) * k + p0 + t];
+            }
+            panel[off + rem..off + 4].fill(0.0);
+        }
+    }
+}
+
+/// Cache-blocked 4x4 packed-panel GEMM kernel accumulating
+/// `c_chunk[0..row_count, 0..n] = a_data[row_start..row_start+row_count, 0..k] * b_data[0..k, 0..n]`.
+#[inline]
+fn gemm_tiled_rows(
+    a_data: &[f64],
+    b_data: &[f64],
+    c_chunk: &mut [f64],
+    row_start: usize,
+    row_count: usize,
+    k: usize,
+    n: usize,
+) {
+    // Fast direct path for skinny matrices (e.g. R @ U_k, Lambda @ F with k <= 12 or n <= 12).
+    if k <= 12 || n <= 12 {
+        for local_i in 0..row_count {
+            let i = row_start + local_i;
+            let a_row = &a_data[i * k..(i + 1) * k];
+            let c_row = &mut c_chunk[local_i * n..(local_i + 1) * n];
+            for (p, &a_ip) in a_row.iter().enumerate() {
+                if a_ip != 0.0 {
+                    axpy_unrolled4(c_row, a_ip, &b_data[p * n..(p + 1) * n]);
+                }
+            }
+        }
+        return;
+    }
+
+    const KC: usize = 128;
+    let m_blk = row_count.div_ceil(4);
+    let n_blk = n.div_ceil(4);
+    let mut pa_buf = vec![0.0_f64; m_blk * KC.min(k) * 4];
+    let mut pb_buf = vec![0.0_f64; n_blk * KC.min(k) * 4];
+
+    let mut p0 = 0usize;
+    while p0 < k {
+        let p_len = (k - p0).min(KC);
+        let stride = p_len * 4;
+        pack_rows_4(
+            a_data,
+            row_start,
+            row_count,
+            k,
+            p0,
+            p_len,
+            &mut pa_buf[..m_blk * stride],
+        );
+        pack_cols_4(b_data, p0, p_len, n, &mut pb_buf[..n_blk * stride]);
+        for bi_b in 0..m_blk {
+            let local_i = bi_b * 4;
+            let r_lim = 4.min(row_count - local_i);
+            let pa = &pa_buf[bi_b * stride..(bi_b + 1) * stride];
+            for bj_b in 0..n_blk {
+                let bj = bj_b * 4;
+                let c_lim = 4.min(n - bj);
+                let pb = &pb_buf[bj_b * stride..(bj_b + 1) * stride];
+                let tile = kernel_panel_4x4(pa, pb);
+                if r_lim == 4 && c_lim == 4 {
+                    for (r, cr) in tile.iter().enumerate() {
+                        let off = (local_i + r) * n + bj;
+                        c_chunk[off] += cr[0];
+                        c_chunk[off + 1] += cr[1];
+                        c_chunk[off + 2] += cr[2];
+                        c_chunk[off + 3] += cr[3];
+                    }
+                } else {
+                    for (r, cr) in tile.iter().enumerate().take(r_lim) {
+                        let off = (local_i + r) * n + bj;
+                        for (s, &val) in cr.iter().enumerate().take(c_lim) {
+                            c_chunk[off + s] += val;
+                        }
+                    }
+                }
+            }
+        }
+        p0 += p_len;
+    }
+}
+
+/// Dense matrix multiplication $C = A B$ (optionally parallelized via `std::thread::scope`)
+/// using a cache-blocked 4x4 packed-panel micro-kernel with zero `B.transpose()` allocation.
 pub fn matmul(a: &Matrix, b: &Matrix, parallel: bool) -> Result<Matrix> {
     if a.ncols() != b.nrows() {
         return Err(FactorError::dimension_mismatch(
@@ -781,82 +1066,146 @@ pub fn matmul(a: &Matrix, b: &Matrix, parallel: bool) -> Result<Matrix> {
         return Ok(Matrix::zeros(m, n));
     }
 
-    let bt = b.transpose();
     let a_data = a.as_slice();
-    let bt_data = bt.as_slice();
+    let b_data = b.as_slice();
     let mut c_data = vec![0.0_f64; m * n];
 
     let flops = m.saturating_mul(k).saturating_mul(n);
-    let n_threads = if parallel && flops >= 65_536 && m >= 8 {
-        worker_count().min(m)
+    let n_threads = if parallel && flops >= PARALLEL_FLOP_THRESHOLD && m >= 16 {
+        worker_count().min(m.div_ceil(4)).max(1)
     } else {
         1
     };
 
     if n_threads <= 1 {
-        for i in 0..m {
-            let a_row = &a_data[i * k..(i + 1) * k];
-            let c_row = &mut c_data[i * n..(i + 1) * n];
-            for j in 0..n {
-                let b_col = &bt_data[j * k..(j + 1) * k];
-                c_row[j] = dot_unrolled4(a_row, b_col);
-            }
-        }
+        gemm_tiled_rows(a_data, b_data, &mut c_data, 0, m, k, n);
     } else {
-        let rows_per_chunk = m.div_ceil(n_threads);
-        thread::scope(|scope| {
-            for (chunk_idx, c_chunk) in c_data.chunks_mut(rows_per_chunk * n).enumerate() {
-                let row_start = chunk_idx * rows_per_chunk;
-                let chunk_rows = c_chunk.len() / n;
-                scope.spawn(move || {
-                    for local_i in 0..chunk_rows {
-                        let i = row_start + local_i;
-                        let a_row = &a_data[i * k..(i + 1) * k];
-                        let c_row = &mut c_chunk[local_i * n..(local_i + 1) * n];
-                        for j in 0..n {
-                            let b_col = &bt_data[j * k..(j + 1) * k];
-                            c_row[j] = dot_unrolled4(a_row, b_col);
-                        }
+        let rows_per_chunk = m.div_ceil(n_threads).div_ceil(4) * 4;
+        if k > 12 && n > 12 {
+            // Pack B panels once in shared L3 cache across all worker threads.
+            const KC: usize = 128;
+            let n_blk = n.div_ceil(4);
+            let mut pb_buf = vec![0.0_f64; n_blk * KC.min(k) * 4];
+            let mut p0 = 0usize;
+            while p0 < k {
+                let p_len = (k - p0).min(KC);
+                let stride = p_len * 4;
+                let pb_slice = &mut pb_buf[..n_blk * stride];
+                pack_cols_4(b_data, p0, p_len, n, pb_slice);
+                let pb_ro: &[f64] = pb_slice;
+                thread::scope(|scope| {
+                    for (chunk_idx, c_chunk) in c_data.chunks_mut(rows_per_chunk * n).enumerate() {
+                        let row_start = chunk_idx * rows_per_chunk;
+                        let chunk_rows = c_chunk.len() / n;
+                        scope.spawn(move || {
+                            let m_blk = chunk_rows.div_ceil(4);
+                            let mut pa_buf = vec![0.0_f64; m_blk * stride];
+                            pack_rows_4(a_data, row_start, chunk_rows, k, p0, p_len, &mut pa_buf);
+                            for bi_b in 0..m_blk {
+                                let local_i = bi_b * 4;
+                                let r_lim = 4.min(chunk_rows - local_i);
+                                let pa = &pa_buf[bi_b * stride..(bi_b + 1) * stride];
+                                for bj_b in 0..n_blk {
+                                    let bj = bj_b * 4;
+                                    let c_lim = 4.min(n - bj);
+                                    let pb = &pb_ro[bj_b * stride..(bj_b + 1) * stride];
+                                    let tile = kernel_panel_4x4(pa, pb);
+                                    if r_lim == 4 && c_lim == 4 {
+                                        for (r, cr) in tile.iter().enumerate() {
+                                            let off = (local_i + r) * n + bj;
+                                            c_chunk[off] += cr[0];
+                                            c_chunk[off + 1] += cr[1];
+                                            c_chunk[off + 2] += cr[2];
+                                            c_chunk[off + 3] += cr[3];
+                                        }
+                                    } else {
+                                        for (r, cr) in tile.iter().enumerate().take(r_lim) {
+                                            let off = (local_i + r) * n + bj;
+                                            for (s, &val) in cr.iter().enumerate().take(c_lim) {
+                                                c_chunk[off + s] += val;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        });
                     }
                 });
+                p0 += p_len;
             }
-        });
+        } else {
+            thread::scope(|scope| {
+                for (chunk_idx, c_chunk) in c_data.chunks_mut(rows_per_chunk * n).enumerate() {
+                    let row_start = chunk_idx * rows_per_chunk;
+                    let chunk_rows = c_chunk.len() / n;
+                    scope.spawn(move || {
+                        gemm_tiled_rows(a_data, b_data, c_chunk, row_start, chunk_rows, k, n);
+                    });
+                }
+            });
+        }
     }
 
     Matrix::from_vec(m, n, c_data)
 }
 
 /// Compute symmetric Gram matrix $G = \text{scale} \cdot A' A \in \mathbb{R}^{n \times n}$
-/// exploiting symmetry (computing only the upper triangle and mirroring).
+/// exploiting symmetry with cache-blocked 4x4 packed panels (single thread spawn across
+/// all `KC` blocks, zero matrix transpose, shared read-only panels in L2/L3 cache).
 pub(crate) fn gram_ata_scaled(a: &Matrix, scale: f64, parallel: bool) -> Result<Matrix> {
+    const KC: usize = 128;
     let m = a.nrows();
     let n = a.ncols();
     if n == 0 {
         return Ok(Matrix::zeros(0, 0));
     }
-    let at = a.transpose();
-    let at_data = at.as_slice();
+    let a_data = a.as_slice();
     let mut g_data = vec![0.0_f64; n * n];
+    let n_blk = n.div_ceil(4);
 
     let flops = m.saturating_mul(n).saturating_mul(n);
-    let n_threads = if parallel && flops >= 65_536 && n >= 16 {
-        worker_count().min(n)
+    let n_threads = if parallel && flops >= PARALLEL_FLOP_THRESHOLD && n >= 32 {
+        worker_count().min(n_blk).max(1)
     } else {
         1
     };
 
     if n_threads <= 1 {
-        for i in 0..n {
-            let row_i = &at_data[i * m..(i + 1) * m];
-            for j in i..n {
-                let row_j = &at_data[j * m..(j + 1) * m];
-                let val = dot_unrolled4(row_i, row_j) * scale;
-                g_data[i * n + j] = val;
-                g_data[j * n + i] = val;
-            }
+        let mut panels = vec![0.0_f64; n_blk * KC.min(m) * 4];
+        let mut p0 = 0usize;
+        while p0 < m {
+            let p_len = (m - p0).min(KC);
+            let p_slice = &mut panels[..n_blk * p_len * 4];
+            pack_cols_4(a_data, p0, p_len, n, p_slice);
+            gram_ata_panels_chunk(p_slice, p_len, n, n_blk, 0, n, &mut g_data);
+            p0 += p_len;
         }
     } else {
-        let splits = balanced_upper_triangle_splits(n, n_threads);
+        // Pack all KC blocks once (contiguous L3-resident layout) so a single std::thread::scope
+        // executes every upper-triangle worker chunk with zero repeated thread spawns.
+        let n_kblocks = m.div_ceil(KC);
+        let mut all_panels = Vec::with_capacity(n_kblocks * n_blk * KC.min(m) * 4);
+        let mut block_meta = Vec::with_capacity(n_kblocks);
+        let mut p0 = 0usize;
+        while p0 < m {
+            let p_len = (m - p0).min(KC);
+            let block_len = n_blk * p_len * 4;
+            let start_off = all_panels.len();
+            all_panels.resize(start_off + block_len, 0.0);
+            pack_cols_4(
+                a_data,
+                p0,
+                p_len,
+                n,
+                &mut all_panels[start_off..start_off + block_len],
+            );
+            block_meta.push((start_off, block_len, p_len));
+            p0 += p_len;
+        }
+        let panels_ro: &[f64] = &all_panels;
+        let meta_ro: &[(usize, usize, usize)] = &block_meta;
+
+        let splits = balanced_upper_triangle_splits_aligned(n, n_threads, 4);
         thread::scope(|scope| {
             let mut rem_slice = g_data.as_mut_slice();
             let mut consumed_rows = 0usize;
@@ -873,30 +1222,172 @@ pub(crate) fn gram_ata_scaled(a: &Matrix, scale: f64, parallel: bool) -> Result<
                 consumed_rows = r_end;
 
                 scope.spawn(move || {
-                    for local_i in 0..chunk_rows {
-                        let i = r_start + local_i;
-                        let row_i = &at_data[i * m..(i + 1) * m];
-                        let out_row = &mut g_chunk[local_i * n..(local_i + 1) * n];
-                        for (j, slot) in out_row.iter_mut().enumerate().skip(i) {
-                            let row_j = &at_data[j * m..(j + 1) * m];
-                            *slot = dot_unrolled4(row_i, row_j) * scale;
-                        }
+                    for &(start_off, block_len, p_len) in meta_ro {
+                        let p_slice = &panels_ro[start_off..start_off + block_len];
+                        gram_ata_panels_chunk(
+                            p_slice, p_len, n, n_blk, r_start, chunk_rows, g_chunk,
+                        );
                     }
                 });
             }
         });
-        // Mirror exact upper triangle to lower triangle (bit-for-bit identical to serial).
-        for i in 0..n {
-            for j in (i + 1)..n {
-                g_data[j * n + i] = g_data[i * n + j];
-            }
+    }
+
+    // Scale upper triangle once and mirror identically to lower triangle.
+    for i in 0..n {
+        g_data[i * n + i] *= scale;
+        for j in (i + 1)..n {
+            let val = g_data[i * n + j] * scale;
+            g_data[i * n + j] = val;
+            g_data[j * n + i] = val;
         }
     }
 
     Matrix::from_vec(n, n, g_data)
 }
 
-/// Compute symmetric Gram matrix $G = \text{scale} \cdot A A' \in \mathbb{R}^{m \times m}$.
+/// Cache-blocked 4x4 register-tiled upper-triangle kernel for $G = A A'$ directly
+/// on row-major `a_data` ($m \times n$).
+#[inline]
+fn gram_aat_upper_chunk(
+    a_data: &[f64],
+    m: usize,
+    n: usize,
+    r_start: usize,
+    chunk_rows: usize,
+    g_chunk: &mut [f64],
+) {
+    let mut local_i = 0usize;
+    let n4 = (n / 4) * 4;
+
+    while local_i + 4 <= chunk_rows {
+        let bi = r_start + local_i;
+        let ri0 = &a_data[bi * n..(bi + 1) * n];
+        let ri1 = &a_data[(bi + 1) * n..(bi + 2) * n];
+        let ri2 = &a_data[(bi + 2) * n..(bi + 3) * n];
+        let ri3 = &a_data[(bi + 3) * n..(bi + 4) * n];
+        let g0_off = local_i * m;
+        let g1_off = (local_i + 1) * m;
+        let g2_off = (local_i + 2) * m;
+        let g3_off = (local_i + 3) * m;
+
+        let mut bj = bi;
+        while bj + 4 <= m {
+            let rj0 = &a_data[bj * n..(bj + 1) * n];
+            let rj1 = &a_data[(bj + 1) * n..(bj + 2) * n];
+            let rj2 = &a_data[(bj + 2) * n..(bj + 3) * n];
+            let rj3 = &a_data[(bj + 3) * n..(bj + 4) * n];
+
+            let mut c00 = 0.0_f64;
+            let mut c01 = 0.0_f64;
+            let mut c02 = 0.0_f64;
+            let mut c03 = 0.0_f64;
+            let mut c10 = 0.0_f64;
+            let mut c11 = 0.0_f64;
+            let mut c12 = 0.0_f64;
+            let mut c13 = 0.0_f64;
+            let mut c20 = 0.0_f64;
+            let mut c21 = 0.0_f64;
+            let mut c22 = 0.0_f64;
+            let mut c23 = 0.0_f64;
+            let mut c30 = 0.0_f64;
+            let mut c31 = 0.0_f64;
+            let mut c32 = 0.0_f64;
+            let mut c33 = 0.0_f64;
+
+            for p in 0..n {
+                let a0 = ri0[p];
+                let a1 = ri1[p];
+                let a2 = ri2[p];
+                let a3 = ri3[p];
+                let b0 = rj0[p];
+                let b1 = rj1[p];
+                let b2 = rj2[p];
+                let b3 = rj3[p];
+                c00 += a0 * b0;
+                c01 += a0 * b1;
+                c02 += a0 * b2;
+                c03 += a0 * b3;
+                c10 += a1 * b0;
+                c11 += a1 * b1;
+                c12 += a1 * b2;
+                c13 += a1 * b3;
+                c20 += a2 * b0;
+                c21 += a2 * b1;
+                c22 += a2 * b2;
+                c23 += a2 * b3;
+                c30 += a3 * b0;
+                c31 += a3 * b1;
+                c32 += a3 * b2;
+                c33 += a3 * b3;
+            }
+            if bj == bi {
+                g_chunk[g0_off + bj] = c00;
+                g_chunk[g0_off + bj + 1] = c01;
+                g_chunk[g0_off + bj + 2] = c02;
+                g_chunk[g0_off + bj + 3] = c03;
+                g_chunk[g1_off + bj + 1] = c11;
+                g_chunk[g1_off + bj + 2] = c12;
+                g_chunk[g1_off + bj + 3] = c13;
+                g_chunk[g2_off + bj + 2] = c22;
+                g_chunk[g2_off + bj + 3] = c23;
+                g_chunk[g3_off + bj + 3] = c33;
+            } else {
+                g_chunk[g0_off + bj] = c00;
+                g_chunk[g0_off + bj + 1] = c01;
+                g_chunk[g0_off + bj + 2] = c02;
+                g_chunk[g0_off + bj + 3] = c03;
+                g_chunk[g1_off + bj] = c10;
+                g_chunk[g1_off + bj + 1] = c11;
+                g_chunk[g1_off + bj + 2] = c12;
+                g_chunk[g1_off + bj + 3] = c13;
+                g_chunk[g2_off + bj] = c20;
+                g_chunk[g2_off + bj + 1] = c21;
+                g_chunk[g2_off + bj + 2] = c22;
+                g_chunk[g2_off + bj + 3] = c23;
+                g_chunk[g3_off + bj] = c30;
+                g_chunk[g3_off + bj + 1] = c31;
+                g_chunk[g3_off + bj + 2] = c32;
+                g_chunk[g3_off + bj + 3] = c33;
+            }
+            bj += 4;
+        }
+        for j_tail in bj..m {
+            let rj = &a_data[j_tail * n..(j_tail + 1) * n];
+            let mut c0 = 0.0_f64;
+            let mut c1 = 0.0_f64;
+            let mut c2 = 0.0_f64;
+            let mut c3 = 0.0_f64;
+            for p in 0..n {
+                let bv = rj[p];
+                c0 += ri0[p] * bv;
+                c1 += ri1[p] * bv;
+                c2 += ri2[p] * bv;
+                c3 += ri3[p] * bv;
+            }
+            g_chunk[g0_off + j_tail] = c0;
+            g_chunk[g1_off + j_tail] = c1;
+            g_chunk[g2_off + j_tail] = c2;
+            g_chunk[g3_off + j_tail] = c3;
+        }
+        local_i += 4;
+    }
+
+    let _ = n4;
+    while local_i < chunk_rows {
+        let i = r_start + local_i;
+        let row_i = &a_data[i * n..(i + 1) * n];
+        let out_row = &mut g_chunk[local_i * m..(local_i + 1) * m];
+        for (j, slot) in out_row.iter_mut().enumerate().skip(i) {
+            let row_j = &a_data[j * n..(j + 1) * n];
+            *slot = dot_unrolled4(row_i, row_j);
+        }
+        local_i += 1;
+    }
+}
+
+/// Compute symmetric Gram matrix $G = \text{scale} \cdot A A' \in \mathbb{R}^{m \times m}$
+/// exploiting symmetry with 4x4 register tiling.
 pub(crate) fn gram_aat_scaled(a: &Matrix, scale: f64, parallel: bool) -> Result<Matrix> {
     let m = a.nrows();
     let n = a.ncols();
@@ -907,24 +1398,16 @@ pub(crate) fn gram_aat_scaled(a: &Matrix, scale: f64, parallel: bool) -> Result<
     let mut g_data = vec![0.0_f64; m * m];
 
     let flops = m.saturating_mul(m).saturating_mul(n);
-    let n_threads = if parallel && flops >= 65_536 && m >= 16 {
-        worker_count().min(m)
+    let n_threads = if parallel && flops >= PARALLEL_FLOP_THRESHOLD && m >= 32 {
+        worker_count().min(m.div_ceil(4)).max(1)
     } else {
         1
     };
 
     if n_threads <= 1 {
-        for i in 0..m {
-            let row_i = &a_data[i * n..(i + 1) * n];
-            for j in i..m {
-                let row_j = &a_data[j * n..(j + 1) * n];
-                let val = dot_unrolled4(row_i, row_j) * scale;
-                g_data[i * m + j] = val;
-                g_data[j * m + i] = val;
-            }
-        }
+        gram_aat_upper_chunk(a_data, m, n, 0, m, &mut g_data);
     } else {
-        let splits = balanced_upper_triangle_splits(m, n_threads);
+        let splits = balanced_upper_triangle_splits_aligned(m, n_threads, 4);
         thread::scope(|scope| {
             let mut rem_slice = g_data.as_mut_slice();
             let mut consumed_rows = 0usize;
@@ -941,22 +1424,18 @@ pub(crate) fn gram_aat_scaled(a: &Matrix, scale: f64, parallel: bool) -> Result<
                 consumed_rows = r_end;
 
                 scope.spawn(move || {
-                    for local_i in 0..chunk_rows {
-                        let i = r_start + local_i;
-                        let row_i = &a_data[i * n..(i + 1) * n];
-                        let out_row = &mut g_chunk[local_i * m..(local_i + 1) * m];
-                        for (j, slot) in out_row.iter_mut().enumerate().skip(i) {
-                            let row_j = &a_data[j * n..(j + 1) * n];
-                            *slot = dot_unrolled4(row_i, row_j) * scale;
-                        }
-                    }
+                    gram_aat_upper_chunk(a_data, m, n, r_start, chunk_rows, g_chunk);
                 });
             }
         });
-        for i in 0..m {
-            for j in (i + 1)..m {
-                g_data[j * m + i] = g_data[i * m + j];
-            }
+    }
+
+    for i in 0..m {
+        g_data[i * m + i] *= scale;
+        for j in (i + 1)..m {
+            let val = g_data[i * m + j] * scale;
+            g_data[i * m + j] = val;
+            g_data[j * m + i] = val;
         }
     }
 
@@ -1156,8 +1635,13 @@ pub(crate) fn solve_spd_slice_in_place(
     l_buf[..n * n].fill(0.0);
 
     for j in 0..n {
-        let diag_sum = sum_sq_unrolled4(&l_buf[j * n..j * n + j]);
-        let diag = a[j * n + j] - diag_sum;
+        let row_j = j * n;
+        let mut diag_sum = 0.0_f64;
+        for k in 0..j {
+            let v = l_buf[row_j + k];
+            diag_sum += v * v;
+        }
+        let diag = a[row_j + j] - diag_sum;
         if !diag.is_finite() || diag <= tol {
             // Fallback to partial-pivoting LU if borderline PSD.
             let a_mat = Matrix::from_vec(n, n, a[..n * n].to_vec())?;
@@ -1167,18 +1651,36 @@ pub(crate) fn solve_spd_slice_in_place(
             return Ok(());
         }
         let l_jj = diag.sqrt();
-        l_buf[j * n + j] = l_jj;
+        l_buf[row_j + j] = l_jj;
         for i in (j + 1)..n {
-            let dot = dot_unrolled4(&l_buf[i * n..i * n + j], &l_buf[j * n..j * n + j]);
-            let a_ij = 0.5 * (a[i * n + j] + a[j * n + i]);
-            l_buf[i * n + j] = (a_ij - dot) / l_jj;
+            let row_i = i * n;
+            let dot = if n <= 12 {
+                let mut s = 0.0_f64;
+                for k in 0..j {
+                    s += l_buf[row_i + k] * l_buf[row_j + k];
+                }
+                s
+            } else {
+                dot_unrolled4(&l_buf[row_i..row_i + j], &l_buf[row_j..row_j + j])
+            };
+            let a_ij = 0.5 * (a[row_i + j] + a[row_j + i]);
+            l_buf[row_i + j] = (a_ij - dot) / l_jj;
         }
     }
 
     // Forward substitution L y = b (stored in x_out).
     for i in 0..n {
-        let dot = dot_unrolled4(&l_buf[i * n..i * n + i], &x_out[..i]);
-        x_out[i] = (b[i] - dot) / l_buf[i * n + i];
+        let row_i = i * n;
+        let dot = if n <= 12 {
+            let mut s = 0.0_f64;
+            for k in 0..i {
+                s += l_buf[row_i + k] * x_out[k];
+            }
+            s
+        } else {
+            dot_unrolled4(&l_buf[row_i..row_i + i], &x_out[..i])
+        };
+        x_out[i] = (b[i] - dot) / l_buf[row_i + i];
     }
 
     // Backward substitution L' x = y.
@@ -1672,7 +2174,7 @@ pub fn symmetric_eigen(
     let use_jacobi = match method {
         EigenSolverMethod::CyclicJacobi => true,
         EigenSolverMethod::SymmetricLanczos => false,
-        EigenSolverMethod::Auto => n <= 128 || k * 3 > n,
+        EigenSolverMethod::Auto => n <= 48 || k * 3 > n,
     };
 
     if use_jacobi {
@@ -1806,12 +2308,13 @@ pub(crate) fn symmetric_eigen_jacobi_into(
                 let a_pp = w[p * n + p];
                 let a_qq = w[q * n + q];
                 let tau = (a_qq - a_pp) / (2.0 * a_pq);
+                let hypot_tau = hypot_one(tau);
                 let t = if tau >= 0.0 {
-                    1.0 / (tau + tau.hypot(1.0))
+                    1.0 / (tau + hypot_tau)
                 } else {
-                    -1.0 / (-tau + tau.hypot(1.0))
+                    -1.0 / (-tau + hypot_tau)
                 };
-                let c = 1.0 / t.hypot(1.0);
+                let c = 1.0 / hypot_one(t);
                 let s = t * c;
                 let rho = s / (1.0 + c);
 
@@ -1954,44 +2457,127 @@ fn compute_off_norm(w: &[f64], n: usize) -> f64 {
     max_abs * (2.0 * scaled_sum).sqrt()
 }
 
+/// 4-row register-tiled symmetric matrix-vector multiply $y = A x$ writing into `y`.
+fn sym_matvec_rows(a_data: &[f64], n: usize, x: &[f64], row_start: usize, y_chunk: &mut [f64]) {
+    let chunk_rows = y_chunk.len();
+    let mut local_i = 0usize;
+    while local_i + 4 <= chunk_rows {
+        let i = row_start + local_i;
+        let r0 = &a_data[i * n..(i + 1) * n];
+        let r1 = &a_data[(i + 1) * n..(i + 2) * n];
+        let r2 = &a_data[(i + 2) * n..(i + 3) * n];
+        let r3 = &a_data[(i + 3) * n..(i + 4) * n];
+        let mut s0 = 0.0_f64;
+        let mut s1 = 0.0_f64;
+        let mut s2 = 0.0_f64;
+        let mut s3 = 0.0_f64;
+        for (p, &xp) in x[..n].iter().enumerate() {
+            s0 += r0[p] * xp;
+            s1 += r1[p] * xp;
+            s2 += r2[p] * xp;
+            s3 += r3[p] * xp;
+        }
+        y_chunk[local_i] = s0;
+        y_chunk[local_i + 1] = s1;
+        y_chunk[local_i + 2] = s2;
+        y_chunk[local_i + 3] = s3;
+        local_i += 4;
+    }
+    while local_i < chunk_rows {
+        let i = row_start + local_i;
+        y_chunk[local_i] = dot_unrolled4(&a_data[i * n..(i + 1) * n], x);
+        local_i += 1;
+    }
+}
+
 /// Parallel or serial symmetric matrix-vector multiply $y = A x$ writing into caller-supplied `y`.
 fn sym_matvec_into(a: &Matrix, x: &[f64], y: &mut [f64], parallel: bool) {
     let n = a.nrows();
     let a_data = a.as_slice();
-    let n_threads = if parallel && n >= 256 {
-        worker_count().min(n / 32).max(1)
+    // Only spawn worker threads when n*n >= ~4M mul-adds so small matrices avoid spawn overhead.
+    let n_threads = if parallel && n >= 2048 {
+        worker_count().min(n.div_ceil(128)).max(1)
     } else {
         1
     };
 
     if n_threads <= 1 {
-        for (i, slot) in y[..n].iter_mut().enumerate() {
-            *slot = dot_unrolled4(&a_data[i * n..(i + 1) * n], x);
-        }
+        sym_matvec_rows(a_data, n, x, 0, &mut y[..n]);
     } else {
-        let rows_per_chunk = n.div_ceil(n_threads);
+        let rows_per_chunk = n.div_ceil(n_threads).div_ceil(4) * 4;
         thread::scope(|scope| {
             for (chunk_idx, y_chunk) in y[..n].chunks_mut(rows_per_chunk).enumerate() {
                 let row_start = chunk_idx * rows_per_chunk;
                 scope.spawn(move || {
-                    for (local_i, out) in y_chunk.iter_mut().enumerate() {
-                        let i = row_start + local_i;
-                        *out = dot_unrolled4(&a_data[i * n..(i + 1) * n], x);
-                    }
+                    sym_matvec_rows(a_data, n, x, row_start, y_chunk);
                 });
             }
         });
     }
 }
 
-/// Kahan-Parlett double Modified Gram-Schmidt orthogonalization of `w` (length `n`)
-/// against flat row-major `basis_flat[0..count * n]`, returning `||w||_2`.
+/// Kahan-Parlett double Classical Gram-Schmidt (CGS2) orthogonalization of `w` (length `n`)
+/// against flat row-major `basis_flat[0..count * n]`, using 4-row tiled dot products
+/// for cache locality and returning `||w||_2`.
 fn double_mgs_flat(w: &mut [f64], basis_flat: &[f64], n: usize, count: usize) -> f64 {
+    if count == 0 {
+        return vec_norm_scaled(w);
+    }
+    let mut h_stack = [0.0_f64; 128];
+    let mut h_heap = Vec::new();
+    let h: &mut [f64] = if count <= h_stack.len() {
+        &mut h_stack[..count]
+    } else {
+        h_heap.resize(count, 0.0);
+        &mut h_heap
+    };
+
     for _pass in 0..2 {
-        for j in 0..count {
-            let q = &basis_flat[j * n..(j + 1) * n];
-            let h = dot_unrolled4(q, w);
-            axpy_unrolled4(w, -h, q);
+        let mut j = 0usize;
+        while j + 4 <= count {
+            let q0 = &basis_flat[j * n..(j + 1) * n];
+            let q1 = &basis_flat[(j + 1) * n..(j + 2) * n];
+            let q2 = &basis_flat[(j + 2) * n..(j + 3) * n];
+            let q3 = &basis_flat[(j + 3) * n..(j + 4) * n];
+            let mut s0 = 0.0_f64;
+            let mut s1 = 0.0_f64;
+            let mut s2 = 0.0_f64;
+            let mut s3 = 0.0_f64;
+            for (p, &wp) in w[..n].iter().enumerate() {
+                s0 += q0[p] * wp;
+                s1 += q1[p] * wp;
+                s2 += q2[p] * wp;
+                s3 += q3[p] * wp;
+            }
+            h[j] = s0;
+            h[j + 1] = s1;
+            h[j + 2] = s2;
+            h[j + 3] = s3;
+            j += 4;
+        }
+        while j < count {
+            h[j] = dot_unrolled4(&basis_flat[j * n..(j + 1) * n], w);
+            j += 1;
+        }
+
+        let mut j = 0usize;
+        while j + 4 <= count {
+            let q0 = &basis_flat[j * n..(j + 1) * n];
+            let q1 = &basis_flat[(j + 1) * n..(j + 2) * n];
+            let q2 = &basis_flat[(j + 2) * n..(j + 3) * n];
+            let q3 = &basis_flat[(j + 3) * n..(j + 4) * n];
+            let h0 = h[j];
+            let h1 = h[j + 1];
+            let h2 = h[j + 2];
+            let h3 = h[j + 3];
+            for (p, wp) in w[..n].iter_mut().enumerate() {
+                *wp -= h0 * q0[p] + h1 * q1[p] + h2 * q2[p] + h3 * q3[p];
+            }
+            j += 4;
+        }
+        while j < count {
+            axpy_unrolled4(w, -h[j], &basis_flat[j * n..(j + 1) * n]);
+            j += 1;
         }
     }
     vec_norm_scaled(w)

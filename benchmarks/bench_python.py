@@ -987,6 +987,7 @@ def main() -> None:
         "python_version": sys.version.split()[0],
         "numpy_version": np.__version__,
         "peak_rss_mb": float(peak_rss_mb()),
+        "scale_ms_median": float(scale["median_ms"]),
         "env_threads": {
             "OMP_NUM_THREADS": os.environ.get("OMP_NUM_THREADS"),
             "OPENBLAS_NUM_THREADS": os.environ.get("OPENBLAS_NUM_THREADS"),
@@ -1005,6 +1006,7 @@ def main() -> None:
         "status": "ok",
         "output": str(OUT_PATH),
         "peak_rss_mb": round(payload["peak_rss_mb"], 2),
+        "scale_ms_median": float(scale["median_ms"]),
         "parity_median_ms": round(parity["median_ms"], 3),
         "parity_load_ms": round(parity["load_ms"], 3),
         "parity_stages_ms": {k: round(v, 3) for k, v in parity["stage_medians_ms"].items()},

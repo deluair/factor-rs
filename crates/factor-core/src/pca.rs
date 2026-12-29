@@ -191,15 +191,35 @@ fn demean_slice_in_place(
     match mode {
         DemeanMode::None => {}
         DemeanMode::TimeSeries => {
+            if t == 0 {
+                return Err(FactorError::insufficient_observations(
+                    1,
+                    0,
+                    "demean_slice_in_place",
+                ));
+            }
+            let inv_t = 1.0 / (t as f64);
+            let t4 = (t / 4) * 4;
             for i in 0..n {
-                let mut w = WelfordStats::new();
                 let off = i * t;
-                for j in 0..t {
-                    w.update(data[off + j])?;
+                let row = &mut data[off..off + t];
+                let mut s0 = 0.0_f64;
+                let mut s1 = 0.0_f64;
+                let mut s2 = 0.0_f64;
+                let mut s3 = 0.0_f64;
+                for c in row[..t4].chunks_exact(4) {
+                    s0 += c[0];
+                    s1 += c[1];
+                    s2 += c[2];
+                    s3 += c[3];
                 }
-                let mean = w.mean()?;
-                for j in 0..t {
-                    data[off + j] -= mean;
+                let mut tail = 0.0_f64;
+                for &v in &row[t4..] {
+                    tail += v;
+                }
+                let mean = (((s0 + s1) + (s2 + s3)) + tail) * inv_t;
+                for v in row.iter_mut() {
+                    *v -= mean;
                 }
             }
         }
@@ -400,29 +420,38 @@ fn asymptotic_pca_balanced(r_tilde: &Matrix, config: &PcaConfig) -> Result<PcaRe
         cumulative_variance_ratio.push(cum.min(1.0));
     }
 
-    let fitted = matmul(&loadings, &factors, config.eigen_config.parallel)?;
-    let residuals = r_tilde.sub(&fitted)?;
-    let rss = {
-        let rn = residuals.frobenius_norm();
-        rn * rn
-    };
-    let total_r2 = 1.0 - rss / tss;
-    let sigma_sq_hat = rss / nt;
-
+    // Fused residuals + RSS + per-asset R^2 in a single L1-friendly row pass
+    // (eliminates separate fitted allocation, sub pass, Frobenius norm pass, and asset_r2 pass).
+    let l_slice = loadings.as_slice();
+    let f_slice = factors.as_slice();
     let r_slice = r_tilde.as_slice();
-    let e_slice = residuals.as_slice();
+    let mut e_data = vec![0.0_f64; n * t];
     let mut asset_r2 = Vec::with_capacity(n);
+    let mut rss = 0.0_f64;
+
     for i in 0..n {
-        let r_row = &r_slice[i * t..(i + 1) * t];
-        let e_row = &e_slice[i * t..(i + 1) * t];
+        let off = i * t;
+        let r_row = &r_slice[off..off + t];
+        let e_row = &mut e_data[off..off + t];
+        let lam_row = &l_slice[i * k..(i + 1) * k];
+        e_row.copy_from_slice(r_row);
+        for (c, &lam_ic) in lam_row.iter().enumerate() {
+            if lam_ic != 0.0 {
+                crate::linalg::axpy_unrolled4(e_row, -lam_ic, &f_slice[c * t..(c + 1) * t]);
+            }
+        }
         let tss_i = sum_sq_unrolled4(r_row);
         let rss_i = sum_sq_unrolled4(e_row);
+        rss += rss_i;
         asset_r2.push(if tss_i > 0.0 {
             1.0 - rss_i / tss_i
         } else {
             0.0
         });
     }
+    let residuals = Matrix::from_vec(n, t, e_data)?;
+    let total_r2 = 1.0 - rss / tss;
+    let sigma_sq_hat = rss / nt;
 
     let information_criteria = match config.max_factors_ic {
         Some(k_max) => Some(build_information_criteria(
@@ -929,6 +958,17 @@ fn build_information_criteria(
     })
 }
 
+/// Internal zero-clone balanced asymptotic PCA on a matrix reference (used by `giglio_xiu`).
+pub(crate) fn asymptotic_pca_ref(returns: &Matrix, config: &PcaConfig) -> Result<PcaResult> {
+    config.validate(returns.nrows(), returns.ncols())?;
+    if config.demean == DemeanMode::None {
+        asymptotic_pca_balanced(returns, config)
+    } else {
+        let r_tilde = demean_matrix(returns, config.demean)?;
+        asymptotic_pca_balanced(&r_tilde, config)
+    }
+}
+
 /// Estimate latent factors and loadings via Connor & Korajczyk (1986) Asymptotic PCA.
 pub fn asymptotic_pca(panel: &EquityPanel, config: &PcaConfig) -> Result<PcaResult> {
     config.validate(panel.n_assets(), panel.n_periods())?;
@@ -940,13 +980,20 @@ pub fn asymptotic_pca(panel: &EquityPanel, config: &PcaConfig) -> Result<PcaResu
     if has_missing {
         if let Some(mask) = panel.observed_mask.as_deref() {
             let completed = complete_unbalanced_panel(panel, mask, config)?;
+            if config.demean == DemeanMode::None {
+                return asymptotic_pca_balanced(&completed, config);
+            }
             let r_tilde = demean_matrix(&completed, config.demean)?;
             return asymptotic_pca_balanced(&r_tilde, config);
         }
     }
 
-    let r_tilde = demean_matrix(&panel.returns, config.demean)?;
-    asymptotic_pca_balanced(&r_tilde, config)
+    if config.demean == DemeanMode::None {
+        asymptotic_pca_balanced(&panel.returns, config)
+    } else {
+        let r_tilde = demean_matrix(&panel.returns, config.demean)?;
+        asymptotic_pca_balanced(&r_tilde, config)
+    }
 }
 
 /// Compute Bai & Ng (2002) $IC_{p1..p3}, PC_{p1..p3}$ and Ahn & Horenstein (2013)

@@ -13,14 +13,14 @@ use factor_core::io::{read_csv_file, CsvConfig, CsvTable, JsonValue};
 use factor_core::pca::DemeanMode;
 use factor_core::stats::{student_t_two_sided_pvalue, HacConfig};
 use factor_core::{
-    asymptotic_pca, barillas_shanken_hac_spanning_test, barillas_shanken_non_nested_test,
-    barillas_shanken_spanning_test, build_managed_portfolios, current_num_threads,
-    evaluate_factor_zoo, fit_ipca, fit_ipca_managed, giglio_xiu_three_pass, hlz_haircut_sharpe,
-    pca_factor_premia_inference, romano_wolf_stepdown_fwer, simulate_benchmark_panel,
-    simulate_factor_zoo, squared_sharpe, with_num_threads, BenchmarkDgpConfig,
-    CharacteristicTransform, EigenConfig, EigenSolverMethod, EquityPanel, FactorError,
-    FactorHypothesis, FactorZooDgpConfig, IpcaConfig, Matrix, MultipleTestingConfig, PcaConfig,
-    PcaDualForm, Result, SharpeTestConfig, ThreePassConfig,
+    asymptotic_pca, available_parallelism_count, barillas_shanken_hac_spanning_test,
+    barillas_shanken_non_nested_test, barillas_shanken_spanning_test, build_managed_portfolios,
+    current_num_threads, evaluate_factor_zoo, fit_ipca, fit_ipca_managed, giglio_xiu_three_pass,
+    hlz_haircut_sharpe, pca_factor_premia_inference, romano_wolf_stepdown_fwer,
+    simulate_benchmark_panel, simulate_factor_zoo, squared_sharpe, with_num_threads,
+    BenchmarkDgpConfig, CharacteristicTransform, EigenConfig, EigenSolverMethod, EquityPanel,
+    FactorError, FactorHypothesis, FactorZooDgpConfig, IpcaConfig, Matrix, MultipleTestingConfig,
+    PcaConfig, PcaDualForm, Result, SharpeTestConfig, ThreePassConfig,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -1485,6 +1485,58 @@ fn cmd_bench(opts: &CliOpts) -> Result<()> {
             .fold(f64::NEG_INFINITY, f64::max);
         let mean_ms = warm_runs_ms.iter().sum::<f64>() / (warm_runs_ms.len() as f64);
 
+        // Thread scaling comparison: 1 thread vs N threads on the exact same in-memory dataset.
+        let active_threads = current_num_threads();
+        let max_threads = available_parallelism_count();
+        let target_n = if active_threads > 1 {
+            active_threads
+        } else {
+            max_threads
+        };
+        let (threads_1_ms, threads_n_ms) = if target_n == 1 {
+            (median_ms, median_ms)
+        } else if active_threads == 1 {
+            let mut n_runs_ms = Vec::with_capacity(runs);
+            with_num_threads(Some(target_n), || {
+                for _ in 0..runs {
+                    let t_run = Instant::now();
+                    let _ =
+                        run_pipeline_on_dataset(&dataset, preloaded_factors.as_ref(), opts, false)?;
+                    n_runs_ms.push(t_run.elapsed().as_secs_f64() * 1_000.0);
+                }
+                Ok(())
+            })?;
+            (median_ms, median_sorted(&n_runs_ms))
+        } else {
+            let mut one_runs_ms = Vec::with_capacity(runs);
+            with_num_threads(Some(1), || {
+                for _ in 0..runs {
+                    let t_run = Instant::now();
+                    let _ =
+                        run_pipeline_on_dataset(&dataset, preloaded_factors.as_ref(), opts, false)?;
+                    one_runs_ms.push(t_run.elapsed().as_secs_f64() * 1_000.0);
+                }
+                Ok(())
+            })?;
+            (median_sorted(&one_runs_ms), median_ms)
+        };
+        let scaling_speedup = if threads_n_ms > 0.0 {
+            threads_1_ms / threads_n_ms
+        } else {
+            1.0
+        };
+        let mut ts_entries = vec![("1".to_string(), JsonValue::Number(threads_1_ms))];
+        if target_n != 1 {
+            ts_entries.push((format!("{target_n}"), JsonValue::Number(threads_n_ms)));
+        }
+        ts_entries.push(("threads_1_ms".to_string(), JsonValue::Number(threads_1_ms)));
+        ts_entries.push(("threads_n".to_string(), JsonValue::Int(target_n as i64)));
+        ts_entries.push(("threads_n_ms".to_string(), JsonValue::Number(threads_n_ms)));
+        ts_entries.push((
+            "speedup_1_to_n".to_string(),
+            JsonValue::Number(scaling_speedup),
+        ));
+
         let payload = JsonValue::Object(vec![
             (
                 "command".to_string(),
@@ -1492,10 +1544,7 @@ fn cmd_bench(opts: &CliOpts) -> Result<()> {
             ),
             ("input".to_string(), JsonValue::String(input.to_string())),
             ("mode".to_string(), JsonValue::String(mode)),
-            (
-                "threads".to_string(),
-                JsonValue::Int(current_num_threads() as i64),
-            ),
+            ("threads".to_string(), JsonValue::Int(active_threads as i64)),
             ("runs".to_string(), JsonValue::Int(runs as i64)),
             ("load_ms".to_string(), JsonValue::Number(load_ms)),
             (
@@ -1511,9 +1560,11 @@ fn cmd_bench(opts: &CliOpts) -> Result<()> {
                 JsonValue::from_f64_slice(&warm_runs_ms),
             ),
             ("median_ms".to_string(), JsonValue::Number(median_ms)),
+            ("scale_ms_median".to_string(), JsonValue::Number(median_ms)),
             ("min_ms".to_string(), JsonValue::Number(min_ms)),
             ("max_ms".to_string(), JsonValue::Number(max_ms)),
             ("mean_ms".to_string(), JsonValue::Number(mean_ms)),
+            ("threads_scaling".to_string(), JsonValue::Object(ts_entries)),
             ("estimates".to_string(), last_estimates),
         ]);
         write_and_print_json(opts.output_path.as_deref(), &payload)

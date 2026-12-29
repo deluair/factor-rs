@@ -8,11 +8,10 @@ use std::thread;
 
 use crate::error::{FactorError, Result};
 use crate::linalg::{
-    axpy_unrolled4, matmul, neumaier_dot, ols_solve, sum_sq_unrolled4, worker_count, EigenConfig,
-    EigenSolverMethod, Matrix, WelfordStats,
+    axpy_unrolled4, gram_aat_scaled, matmul, neumaier_dot, ols_solve, sum_sq_unrolled4,
+    worker_count, EigenConfig, EigenSolverMethod, Matrix, WelfordStats,
 };
-use crate::panel::EquityPanel;
-use crate::pca::{asymptotic_pca, DemeanMode, PcaConfig, PcaNormalization};
+use crate::pca::{asymptotic_pca_ref, DemeanMode, PcaConfig, PcaNormalization};
 use crate::stats::{f_dist_upper_tail, newey_west_cov, normal_two_sided_pvalue, HacConfig};
 
 /// Configuration for the Giglio & Xiu (2021) 3-Pass estimator.
@@ -167,18 +166,39 @@ pub struct ThreePassGridPoint {
     pub cross_sectional_r2: f64,
 }
 
-/// Compute row-wise time-series means of an $M \times T$ matrix.
+/// Compute row-wise time-series means of an $M \times T$ matrix via 4x unrolled pairwise sum
+/// (avoids `M * T` per-element divisions in `WelfordStats` for already-validated finite data).
 fn row_means(m: &Matrix) -> Result<Vec<f64>> {
     let rows = m.nrows();
     let cols = m.ncols();
+    if cols == 0 {
+        return Err(FactorError::insufficient_observations(1, 0, "row_means"));
+    }
     let data = m.as_slice();
+    let inv_cols = 1.0 / (cols as f64);
+    let cols4 = (cols / 4) * 4;
     let mut means = Vec::with_capacity(rows);
     for r in 0..rows {
-        let mut w = WelfordStats::new();
-        for c in 0..cols {
-            w.update(data[r * cols + c])?;
+        let row = &data[r * cols..(r + 1) * cols];
+        let mut s0 = 0.0_f64;
+        let mut s1 = 0.0_f64;
+        let mut s2 = 0.0_f64;
+        let mut s3 = 0.0_f64;
+        for chunk in row[..cols4].chunks_exact(4) {
+            s0 += chunk[0];
+            s1 += chunk[1];
+            s2 += chunk[2];
+            s3 += chunk[3];
         }
-        means.push(w.mean()?);
+        let mut tail = 0.0_f64;
+        for &v in &row[cols4..] {
+            tail += v;
+        }
+        let mean = (((s0 + s1) + (s2 + s3)) + tail) * inv_cols;
+        if !mean.is_finite() {
+            return Err(FactorError::non_finite("row_means", r, 0, mean));
+        }
+        means.push(mean);
     }
     Ok(means)
 }
@@ -306,16 +326,14 @@ fn run_passes_2_and_3(
     // Sigma_lambda^iid = eta * Sigma_v * eta' + (gamma' Sigma_v^{-1} gamma) * Sigma_z,
     // with Sigma_v = I_K under Pass 1 normalization.
     let gamma_sq = neumaier_dot(&latent_risk_premia, &latent_risk_premia);
-    let eta_t = eta_matrix.transpose();
-    let eta_eta_t = matmul(&eta_matrix, &eta_t, par)?;
+    let eta_eta_t = gram_aat_scaled(&eta_matrix, 1.0, false)?;
 
     let denom_z = if config.small_sample_dof {
         (t - k - 1) as f64
     } else {
         t as f64
     };
-    let zt = z_hat.transpose();
-    let sigma_z = matmul(&z_hat, &zt, par)?.scale(1.0 / denom_z)?;
+    let sigma_z = gram_aat_scaled(&z_hat, 1.0 / denom_z, par)?;
 
     let mut cov_iid_data = vec![0.0_f64; d * d];
     let eet_slice = eta_eta_t.as_slice();
@@ -474,14 +492,13 @@ pub fn giglio_xiu_three_pass(
     let r_bar = row_means(test_returns)?;
     let (g_bar, g_tss) = demean_candidates(candidate_factors)?;
 
-    // Pass 1: Asymptotic PCA on time-demeaned test-asset returns.
-    let panel = EquityPanel::from_returns(test_returns.clone())?;
+    // Pass 1: Asymptotic PCA on time-demeaned test-asset returns (zero-clone input).
     let mut pca_cfg = PcaConfig::new(config.n_factors);
     pca_cfg.demean = DemeanMode::TimeSeries;
     pca_cfg.normalization = PcaNormalization::FactorsOrthogonal;
     pca_cfg.solver = config.pca_solver;
     pca_cfg.eigen_config = config.eigen_config;
-    let pca = asymptotic_pca(&panel, &pca_cfg)?;
+    let pca = asymptotic_pca_ref(test_returns, &pca_cfg)?;
 
     run_passes_2_and_3(
         &r_bar,
@@ -530,13 +547,12 @@ pub fn three_pass_sensitivity_grid(
     let (g_bar, g_tss) = demean_candidates(candidate_factors)?;
 
     // Run Pass 1 once at k_max and slice prefixes 1..=k_max (exact nested PCA property).
-    let panel = EquityPanel::from_returns(test_returns.clone())?;
     let mut pca_cfg = PcaConfig::new(k_max);
     pca_cfg.demean = DemeanMode::TimeSeries;
     pca_cfg.normalization = PcaNormalization::FactorsOrthogonal;
     pca_cfg.solver = base_config.pca_solver;
     pca_cfg.eigen_config = base_config.eigen_config;
-    let pca_max = asymptotic_pca(&panel, &pca_cfg)?;
+    let pca_max = asymptotic_pca_ref(test_returns, &pca_cfg)?;
 
     let v_all = pca_max.factors.as_slice();
     let b_all = pca_max.loadings.as_slice();

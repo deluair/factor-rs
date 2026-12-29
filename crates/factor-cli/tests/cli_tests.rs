@@ -361,6 +361,8 @@ fn cli_bench_cold_and_warm_timings() {
     assert!(s.contains("\"cold_total_ms\""));
     assert!(s.contains("\"warm_runs_ms\""));
     assert!(s.contains("\"median_ms\""));
+    assert!(s.contains("\"scale_ms_median\""));
+    assert!(s.contains("\"threads_scaling\""));
     assert!(s.contains("\"estimates\""));
 }
 
